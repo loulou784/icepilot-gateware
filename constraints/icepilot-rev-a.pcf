@@ -1,0 +1,54 @@
+# IcePilot rev A — iCE5LP4K-SG48 pin constraints.
+# Written from icepilot-rev-a-hardware.md §6 (the upstream claude/icepilot-rev-a.pcf
+# was not reachable). Every I/O bank is 3.3 V LVCMOS.
+#
+# Rules:
+#   - pin 16 (config flash CS#) is deliberately NOT constrained: never drive it.
+#   - no pull-ups / pull-downs on the channel pins (the TXS0108E dislikes them;
+#     they are plain outputs in protocol 2.0).
+#   - pins 7/8 (CDONE/CRESET_B) are dedicated config pins.
+#   - unused: 20, 23, 25, 26, 27, 28, 31, 34.
+
+# Clock: 12 MHz oscillator -> SB_PLL40_PAD
+set_io clk12        35
+
+# SPI6 slave (Pi master). Pin 14 (IOB_32a_SPI_SO, flash SI) = MOSI in;
+# pin 17 (IOB_33b_SPI_SI, flash SO) = MISO out, Hi-Z while CS (18) is high.
+# (§6 of the first hand-off had 14/17 swapped; corrected from the schematic.)
+set_io spi_sck      15
+set_io spi_mosi     14
+set_io spi_miso     17
+set_io spi_cs_n     18
+set_io fpga_irq     19
+
+# Servo translators
+set_io servo_oe     13
+
+# Channels CH1..CH16 (servo_ch[0] = CH1)
+set_io servo_ch[0]  12
+set_io servo_ch[1]  11
+set_io servo_ch[2]  10
+set_io servo_ch[3]   9
+set_io servo_ch[4]   6
+set_io servo_ch[5]   4
+set_io servo_ch[6]   3
+set_io servo_ch[7]   2
+set_io servo_ch[8]  48
+set_io servo_ch[9]  47
+set_io servo_ch[10] 46
+set_io servo_ch[11] 45
+set_io servo_ch[12] 44
+set_io servo_ch[13] 43
+set_io servo_ch[14] 42
+set_io servo_ch[15] 38
+
+# RC input, safety, buzzer
+set_io rcin         21
+set_io safety_sw    36
+set_io safety_led   32
+set_io buzzer       37
+
+# RGB LED (SB_RGB_DRV current sinks)
+set_io rgb0         41
+set_io rgb1         40
+set_io rgb2         39
