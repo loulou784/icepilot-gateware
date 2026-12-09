@@ -10,12 +10,14 @@ reg         rcin = 1'b0, sw = 1'b0;
 wire        servo_oe, led, buz;
 wire [15:0] ch;
 wire [2:0]  rgb;
+wire        clk_ref;
 
 icepilot_core #(.BUILD_ID(16'hB1D0)) dut (
     .clk(clk), .rst(rst),
     .spi_sck(sck), .spi_mosi(mosi), .spi_cs_n(csn), .spi_miso(miso_core),
     .servo_oe(servo_oe), .ch_out(ch),
-    .rcin_pin(rcin), .safety_pin(sw), .safety_led(led), .buzzer(buz), .rgb_on(rgb)
+    .rcin_pin(rcin), .safety_pin(sw), .safety_led(led), .buzzer(buz), .rgb_on(rgb),
+    .clk_ref(clk_ref)
 );
 
 // Pin model: tri-state while CS is high, 8 ns pad + 100 ohm trace delay.
@@ -93,6 +95,20 @@ task rd16(input [6:0] a, output [15:0] v);
         spi_byte({1'b1, a}, d);
         spi_byte(8'h00, v[7:0]);
         spi_byte(8'h00, v[15:8]);
+        spi_end;
+    end
+endtask
+
+// CLK_CNT_LO/HI in one transaction: the snapshot taken when CS fell
+task rd_clk(output [31:0] c);
+    reg [7:0] d;
+    begin
+        spi_begin;
+        spi_byte(8'h88, d);
+        spi_byte(8'h00, c[7:0]);
+        spi_byte(8'h00, c[15:8]);
+        spi_byte(8'h00, c[23:16]);
+        spi_byte(8'h00, c[31:24]);
         spi_end;
     end
 endtask

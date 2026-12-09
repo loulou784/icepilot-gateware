@@ -1,15 +1,16 @@
 # IcePilot rev A — Pi ↔ FPGA SPI protocol
 
-**Protocol version 2.0** (`VERSION` register = `0x0200`). Minimal feature set.
+**Protocol version 2.1** (`VERSION` register = `0x0201`). Minimal feature set.
 
 This file is the interface contract between the IcePilot gateware (this repository) and
-the ArduPilot QNX HAL drivers (`AP_HAL_QNX` RCOutput / RCInput / safety / notify).
+the ArduPilot drivers (`libraries/AP_IcePilot`, used by the Linux and QNX HALs).
 It is the single source of truth: if the gateware and this file disagree, the gateware is
 wrong. Every change goes in the [changelog](#changelog) at the end.
 
-Scope of 2.0: 16 PWM outputs at a fixed 50 Hz, PPM input decoded in the FPGA, safety
-button, safety LED, RGB LED on/off, buzzer tone. Nothing else (no DShot, OneShot, GPIO,
-capture, FIFOs or IRQ).
+Scope of 2.x: 16 PWM outputs at a fixed 50 Hz, PPM input decoded in the FPGA, safety
+button, safety LED, RGB LED on/off, buzzer tone, and (2.1) a clock counter and clock
+reference so the Pi can measure the FPGA clock. Nothing else (no DShot, OneShot, GPIO,
+capture, FIFOs or interrupts).
 
 ---
 
@@ -24,9 +25,9 @@ capture, FIFOs or IRQ).
 | **SCLK max** | **8 MHz** (recommended 4–8 MHz; BCM2711 CDIV 64 → 7.8125 MHz) |
 | CS timing | ≥ 50 ns CS↓ → first SCLK↑; ≥ 50 ns last SCLK↓ → CS↑; ≥ 100 ns CS high between transactions |
 | MISO | **Hi-Z whenever CS is high** (the net is shared with the config flash SO and the MCP2518FD) |
-| `FPGA_IRQ` (GPIO25) | not used in 2.0, driven low |
+| `FPGA_IRQ` (GPIO25) | not an interrupt: clock reference, core clock / 2²³ (5.72 Hz at 48 MHz, 50 % duty), §8 |
 
-The FPGA runs at 48 MHz and oversamples SCLK/MOSI/CS. Each read register is fetched after
+The FPGA core runs at a nominal 48 MHz (§8) and oversamples SCLK/MOSI/CS. Each read register is fetched after
 the bits that select it have been received. MISO is valid ≤ 95 ns after the SCLK edge
 that completed the previous register, hence the 8 MHz limit.
 
@@ -61,7 +62,9 @@ Write SCRATCH     : 03 EF BE                           (SCRATCH = 0xBEEF)
 | 0x05 | `CONTROL` | RW | `0x0000` | bit 0 `OUT_EN`: request `SERVO_OE` high (§4) |
 | 0x06 | `LEDS` | RW | `0x0001` | bit 0 safety LED, bit 1 RGB red, bit 2 RGB green, bit 3 RGB blue (1 = on) |
 | 0x07 | `BUZZER` | RW | `0x0000` | tone period in µs, 50 % duty. 0, or outside 50–10000, = silent |
-| 0x0F | `BUILD_ID` | R | build | low 16 bits of the gateware git hash |
+| 0x08 | `CLK_CNT_LO` | R | — | core clock cycles counted, bits 15:0 (snapshot, §8) |
+| 0x09 | `CLK_CNT_HI` | R | — | bits 31:16 of the same snapshot |
+| 0x0F | `BUILD_ID` | R | build | 16 bits of a hash of the sources, constraints and clock option (Makefile) |
 | 0x10–0x1F | `CH[n]` | RW | `0x0000` | PWM pulse width of channel n+1 in µs, 0 = no pulse. Writing kicks the watchdog |
 | 0x20 | `RCIN_STATUS` | R | `0x0000` | [4:0] channels in the last good PPM frame (0 = none yet), [15:8] frame counter (+1 per good frame, wraps) |
 | 0x21–0x30 | `RCIN_CH[n]` | R | `0x0000` | PPM channel n+1 in µs (last value received) |
@@ -74,6 +77,10 @@ Write SCRATCH     : 03 EF BE                           (SCRATCH = 0xBEEF)
 | 1 | `WDT_TRIPPED` | no `CH` write for 100 ms: all pulses stopped |
 | 2 | `SERVO_OE` | actual `SERVO_OE` pin state |
 | 3 | `VALUES_WRITTEN` | at least one `CH` write since configuration |
+| 4 | `CLK_INTERNAL` | 1 = core clock from the internal oscillator (`SB_HFOSC`), 0 = 12 MHz oscillator + PLL (2.1) |
+
+Bits 15..5 read 0. A driver can treat a STATUS value with any of them set as a failed
+read (an unconfigured FPGA leaves MISO floating high).
 
 ## 4. Servo outputs
 
@@ -131,11 +138,49 @@ Write SCRATCH     : 03 EF BE                           (SCRATCH = 0xBEEF)
 ## 7. Driver checklist
 
 1. Boot step (hardware doc §5): CRESET pulse, wait for CDONE.
-2. Read 0x00 with 4 data bytes: expect `ICEP`. Read `VERSION`; major must be 2.
-3. Write `CH1..16` (burst at 0x10), then `CONTROL = 0x0001`.
-4. Every loop: burst-write `CH1..16` (≤ 100 ms apart).
-5. Poll `STATUS` (button) and the RCIN block (0x20..0x30).
-6. Notify: write `LEDS` and `BUZZER` as needed.
+2. Read 0x00 with 4 data bytes: expect `ICEP`. Read `VERSION` and `BUILD_ID` and compare
+   them with the bitstream the firmware carries (§9); reflash only if they differ.
+3. Measure the core clock (§8) and scale every time value written or read.
+4. Write `CH1..16` (burst at 0x10), then `CONTROL = 0x0001`.
+5. Every loop: burst-write `CH1..16` (≤ 100 ms apart).
+6. Poll `STATUS` (button) and the RCIN block (0x20..0x30).
+7. Notify: write `LEDS` and `BUZZER` as needed.
+
+## 8. Core clock and its measurement (2.1)
+
+Rev A boards run the core from the iCE40's internal oscillator (`SB_HFOSC`, 48 MHz,
+`CLKHF_DIV 0b00`): their 12 MHz oscillator was fitted backwards and is dead. The internal
+oscillator is not precise: the rev A board measured 48.13–48.15 MHz at room temperature
+(+0.3 %), and the datasheet tolerance over temperature is several percent. Every time in
+this protocol is counted in core clocks (1 µs = 48 clocks), so it scales with the clock:
+servo pulse widths and the 20 ms frame, PPM values, the buzzer period, the debounce and the
+watchdog. Boards with a working oscillator can use the PLL build (`make pll`,
+`STATUS.CLK_INTERNAL` = 0), which is crystal-accurate.
+
+- **`CLK_CNT`** (0x08–0x09): a free-running 32-bit count of core clock cycles (wraps every
+  ~89 s). It is copied into a snapshot when CS falls, and both registers read that
+  snapshot, so read them in one transaction (`88 00 00 00 00`) to get one 32-bit value.
+- **Measuring:** read `CLK_CNT` twice, a known time apart on the Pi's clock (≥ 1 s), and
+  timestamp each read at the start of the transfer (or the middle of a short one).
+  f = ΔCLK_CNT / Δt. With ~50 µs of scheduling jitter, 1 s gives ~50 ppm and 10 s ~5 ppm.
+  Repeat now and then: the oscillator drifts with temperature.
+- **Scaling:** let k = f / 48 MHz. One FPGA "µs" lasts 1/k µs. To get a pulse of T µs,
+  write `round(T × k)`; a PPM value v is `v / k` µs; a buzzer tone of F Hz is
+  `round(k × 1e6 / F)`. The 50 Hz frame and the 100 ms watchdog scale by 1/k (by
+  0.3 % on rev A), which is harmless.
+- **`FPGA_IRQ`** (GPIO25) carries bit 22 of the same counter: a square wave at
+  f / 2²³ (5.72 Hz at 48 MHz). It is a reference to check the clock with a scope or a
+  GPIO timestamp; the SPI counter is the precise way.
+
+## 9. Version check and reflash
+
+`VERSION` and `BUILD_ID` identify the bitstream. The build writes them next to the
+bitstream, in `build/icepilot.id` (`"0201 7049"`: VERSION, BUILD_ID in hex). The firmware
+embeds both files; at start-up it reads the FPGA's ID, `VERSION` and `BUILD_ID` and reflashes
+the configuration flash only if the FPGA does not answer `ICEP` or either value differs.
+After configuring, the iCE40 leaves the flash in deep power-down: send RES (`0xAB`) and wait
+≥ 35 µs before any other flash command, or reads return `FF` and erases time out. The
+reflash sequence is in the hardware doc §5.
 
 ---
 
@@ -145,3 +190,4 @@ Write SCRATCH     : 03 EF BE                           (SCRATCH = 0xBEEF)
 |---|---|---|
 | 2026-11-22 | 1.0 | First version (full IOMCU-like feature set). Not implemented. |
 | 2026-11-22 | 2.0 | **Replaces 1.0.** Simplified to the minimum: fixed 50 Hz PWM on 16 channels, PPM decoded in the FPGA, button/LEDs/buzzer. New register map. MOSI = FPGA pin 14, MISO = pin 17 (corrected from the schematic). |
+| 2026-12-08 | 2.1 | Core clock from the internal oscillator by default (rev A's 12 MHz oscillator is dead); PLL build kept as an option. New `CLK_CNT_LO/HI` (0x08–0x09), `STATUS.CLK_INTERNAL` (bit 4), `FPGA_IRQ` = clock / 2²³ reference. `BUILD_ID` is a hash of the sources. §8 clock measurement, §9 version check. A 2.0 driver that rejects STATUS values with reserved bits set must accept bit 4. |

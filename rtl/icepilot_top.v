@@ -1,6 +1,12 @@
 // IcePilot rev A — iCE5LP4K-SG48 top level (pins: constraints/icepilot-rev-a.pcf).
-// 12 MHz -> SB_PLL40_PAD -> 48 MHz core; SB_IO tri-state for MISO;
-// SB_RGB_DRV + SB_LED_DRV_CUR for the status LED. Protocol 2.0 (minimal).
+// Core clock 48 MHz, from one of:
+//   - default: the internal oscillator SB_HFOSC (CLKHF_DIV 0b00). Rev A boards
+//     need it: their 12 MHz oscillator on pin 35 was fitted backwards and is dead.
+//     About +0.3 % fast at room temperature; the Pi measures it (CLK_CNT).
+//   - ICEPILOT_PLL defined: 12 MHz on pin 35 -> SB_PLL40_PAD -> 48 MHz, for boards
+//     with a working oscillator.
+// SB_IO tri-state for MISO; SB_RGB_DRV + SB_LED_DRV_CUR for the status LED.
+// FPGA_IRQ carries clk / 2^23 (5.72 Hz) as a clock reference. Protocol 2.1.
 `default_nettype none
 
 `ifndef BUILD_ID
@@ -8,12 +14,12 @@
 `endif
 
 module icepilot_top (
-    input  wire        clk12,        // pin 35
+    input  wire        clk12,        // pin 35 (unused with SB_HFOSC)
     input  wire        spi_sck,      // pin 15
     input  wire        spi_mosi,     // pin 14 (IOB_32a_SPI_SO, flash SI)
     output wire        spi_miso,     // pin 17 (IOB_33b_SPI_SI, flash SO), Hi-Z while CS is high
     input  wire        spi_cs_n,     // pin 18
-    output wire        fpga_irq,     // pin 19, unused in protocol 2.0 (driven low)
+    output wire        fpga_irq,     // pin 19: clk / 2^23 reference (protocol 2.1)
     output wire        servo_oe,     // pin 13
     output wire [15:0] servo_ch,     // CH1..CH16 (outputs only; no pull-ups)
     input  wire        rcin,         // pin 21
@@ -26,6 +32,8 @@ module icepilot_top (
 );
     // ---------------- clock / reset ----------------
     wire clk, pll_lock;
+`ifdef ICEPILOT_PLL
+    localparam CLK_INTERNAL = 1'b0;
     SB_PLL40_PAD #(
         .FEEDBACK_PATH("SIMPLE"),
         .DIVR(4'b0000),          // 12 MHz / 1
@@ -39,6 +47,15 @@ module icepilot_top (
         .RESETB(1'b1),
         .BYPASS(1'b0)
     );
+`else
+    localparam CLK_INTERNAL = 1'b1;
+    SB_HFOSC #(.CLKHF_DIV("0b00")) u_hfosc (   // 48 MHz
+        .CLKHFPU(1'b1),
+        .CLKHFEN(1'b1),
+        .CLKHF(clk)
+    );
+    assign pll_lock = 1'b1;
+`endif
 
     reg [3:0] rst_cnt = 4'd0;
     reg       rst     = 1'b1;
@@ -58,14 +75,15 @@ module icepilot_top (
     wire       miso_d;
     wire [2:0] rgb_on;
 
-    icepilot_core #(.BUILD_ID(`BUILD_ID)) u_core (
+    wire clk_ref;
+    icepilot_core #(.BUILD_ID(`BUILD_ID), .CLK_INTERNAL(CLK_INTERNAL)) u_core (
         .clk(clk), .rst(rst),
         .spi_sck(spi_sck), .spi_mosi(spi_mosi), .spi_cs_n(spi_cs_n), .spi_miso(miso_d),
         .servo_oe(servo_oe), .ch_out(servo_ch),
         .rcin_pin(rcin), .safety_pin(safety_sw), .safety_led(safety_led),
-        .buzzer(buzzer), .rgb_on(rgb_on)
+        .buzzer(buzzer), .rgb_on(rgb_on), .clk_ref(clk_ref)
     );
-    assign fpga_irq = 1'b0;
+    assign fpga_irq = clk_ref;
 
     // ---------------- MISO: driven only while CS is low ----------------
     SB_IO #(

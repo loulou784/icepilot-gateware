@@ -1,15 +1,18 @@
 # IcePilot rev A gateware
 
 Gateware for the Lattice **iCE5LP4K-SG48** on the IcePilot rev A HAT (Raspberry Pi 4,
-QNX SDP 8, ArduPilot Rover). The hardware is described in
-`~/Documents/icepilot-rev-a-hardware.md`; the Pi ↔ FPGA interface contract is
-[`docs/spi-protocol.md`](docs/spi-protocol.md) (**protocol 2.0, minimal**).
+ArduPilot on Linux or QNX SDP 8). The hardware is described in
+`icepilot-rev-a-hardware.md`; the Pi ↔ FPGA interface contract is
+[`docs/spi-protocol.md`](docs/spi-protocol.md) (**protocol 2.1, minimal**). The ArduPilot
+driver is `libraries/AP_IcePilot` (branch `icepilot` of `loulou784/ardupilot`), which
+embeds `build/icepilot.bin` and `build/icepilot.id`.
 
 What it does:
 
 | Function | Implementation |
 |---|---|
-| Clock | 12 MHz (pin 35) → `SB_PLL40_PAD` → 48 MHz (DIVR 0, DIVF 63, DIVQ 4, FILTER_RANGE 1) |
+| Clock | internal oscillator `SB_HFOSC` 48 MHz (`CLKHF_DIV 0b00`), default: rev A's 12 MHz oscillator is dead. `make pll`: 12 MHz (pin 35) → `SB_PLL40_PAD` → 48 MHz (DIVR 0, DIVF 63, DIVQ 4, FILTER_RANGE 1) |
+| Clock measurement | 32-bit core-clock counter `CLK_CNT` (snapshot at CS↓), `STATUS.CLK_INTERNAL`; `FPGA_IRQ` = clock / 2²³ (5.72 Hz) as a reference. The driver scales all times by the measured clock |
 | SPI slave | Pi SPI6 CE0, mode 0, ≤ 8 MHz, 16-bit little-endian registers, auto-increment. MOSI = pin 14, MISO = pin 17 (Hi-Z while CS is high) |
 | Servo outputs | 16 channels, fixed 50 Hz PWM, width in µs (0 = no pulse) |
 | `SERVO_OE` | low until the Pi has written a channel value **and** set `CONTROL.OUT_EN` |
@@ -19,8 +22,8 @@ What it does:
 | Safety LED, RGB LED | on/off from the `LEDS` register. RGB via `SB_RGB_DRV` + `SB_LED_DRV_CUR`, red 12 mA, green 8 mA, blue 4 mA |
 | Buzzer | 50 % square wave at the period in `BUZZER` (100 Hz–20 kHz); silent otherwise, never left high |
 
-Not in protocol 2.0: DShot/OneShot, per-bank rates, GPIO or capture modes, SBUS/CRSF
-UART RCIN, IRQ (pin 19 is driven low). Version 1.0 of the protocol described these. It was
+Not in protocol 2.x: DShot/OneShot, per-bank rates, GPIO or capture modes, SBUS/CRSF
+UART RCIN, interrupts (pin 19 carries the clock reference). Version 1.0 of the protocol described these. It was
 never implemented, and its history is kept in git (`d9fbc7c`).
 
 ## Layout
@@ -28,11 +31,15 @@ never implemented, and its history is kept in git (`d9fbc7c`).
 ```
 constraints/icepilot-rev-a.pcf   pin constraints (written from hardware doc §6 + schematic correction)
 docs/spi-protocol.md             interface contract (register map, timing, behaviour)
-rtl/icepilot_top.v               top level: PLL, reset, MISO SB_IO, RGB driver
+rtl/icepilot_top.v               top level: SB_HFOSC (or PLL with ICEPILOT_PLL), reset, MISO SB_IO, RGB driver
 rtl/icepilot_core.v              registers, PWM, watchdog, PPM, button, LEDs, buzzer
 rtl/spi_slave.v                  oversampled mode-0 SPI slave
 rtl/blink_top.v                  bring-up blink bitstream (no PLL)
 sim/                             iverilog testbenches
+scripts/pnr-sweep.sh             place and route with a seed sweep and a timing margin
+bringup/                         rev A bring-up sources (2026-12-08): icepilot_hfosc.v (first
+                                 internal-oscillator top), icepilot_button_rgb_test.v (LED/button/
+                                 buzzer test bitstream) and its testbench, PLL and pin diagnostics
 Makefile
 ```
 
@@ -60,26 +67,30 @@ make blink
 make sim
 ```
 
-- `make` → `build/icepilot.bin`. It prints the utilisation and the post-route Fmax, and
-  fails if 48 MHz is not met.
+- `make` → `build/icepilot.bin` and `build/icepilot.id` (`VERSION BUILD_ID`, hex), internal
+  oscillator. `make pll` → `build/icepilot_pll.bin` / `.id`, 12 MHz oscillator + PLL.
+- Place and route tries seeds 1–12 (`SEEDS`) and keeps the first that reaches 50.4 MHz
+  (`FREQ_TARGET`, 48 MHz + 5 %: the internal oscillator runs fast, and seed 1 once missed
+  48 MHz). It prints the utilisation, the seed and the Fmax.
+- `BUILD_ID` (register 0x0F) is 16 bits of a SHA-1 of the RTL, the constraints and the clock
+  option, so any change to them gives a new ID, committed or not.
 - `make blink` → `build/blink.bin`.
 - `make sim` runs every testbench (about 5 minutes; `make -j5 sim` runs them in parallel).
 
-Current results (yosys 0.71, nextpnr 0.11.1, seed 1):
+Current results (protocol 2.1, yosys 0.71, nextpnr 0.11.1):
 
-| Resource | Used |
-|---|---|
-| Logic cells | 1876 / 3520 (53 %) — 1138 LUT4 |
-| EBR | 0 / 20 |
-| I/O | 27 / 39 |
-| PLL, RGB_DRV, LED_DRV_CUR | 1 / 1 each |
-| Fmax (48 MHz clock) | 50.6 MHz (seeds 2–4: 49.5–50.3 MHz) |
+| Build | Logic cells | Seed | Fmax | VERSION BUILD_ID |
+|---|---|---|---|---|
+| `make` (SB_HFOSC) | 1997 / 3520 (56 %) | 2 (seed 1: 49.2 MHz) | 50.95 MHz | `0201 7049` |
+| `make pll` | 2004 / 3520 (56 %) | 1 | 50.99 MHz | `0201 b7de` |
+
+Both use 27 / 39 I/O, no EBR, and the RGB_DRV and LED_DRV_CUR.
 
 ## Testbenches
 
 | Test | Checks |
 |---|---|
-| `tb_spi` | ID burst reads `ICEP`, VERSION/BUILD_ID/reset values, 40 SCRATCH write/read pairs at random SCK phase against the 48 MHz clock (8 MHz, MISO sampled 5 ns before SCK rises, 8 ns pad delay modelled), 16-register burst write + read-back, MISO Hi-Z when CS is high, half-register writes discarded, read-only registers ignore writes, 1 MHz operation |
+| `tb_spi` | ID burst reads `ICEP`, VERSION 0x0201/BUILD_ID/reset values, `STATUS.CLK_INTERNAL`, `CLK_CNT` counts 4800 ± 2 clocks between two reads 100 µs apart, `FPGA_IRQ` = counter bit 22, 40 SCRATCH write/read pairs at random SCK phase against the 48 MHz clock (8 MHz, MISO sampled 5 ns before SCK rises, 8 ns pad delay modelled), 16-register burst write + read-back, MISO Hi-Z when CS is high, half-register writes discarded, read-only registers ignore writes, 1 MHz operation |
 | `tb_pwm` | `SERVO_OE` held low until values are written, pulse widths 1000/1500/2000 µs (±10 ns), 20 000 µs period, all channels start together, value 0 never pulses, `OUT_EN = 0` drops `SERVO_OE` |
 | `tb_wdt` | not tripped before the first write, trips 100–101 ms after the last channel write, `STATUS` bits, no pulses while tripped, resumes after a write |
 | `tb_ppm` | 8-channel PPM of both polarities, 16 channels, values ±1 µs, channel count and frame counter (published 2.7 ms after the frame's last edge), a frame with an out-of-range slot is rejected and the next good one is counted |
@@ -121,9 +132,16 @@ same (hold CRESET low while programming).
 6. Button → `STATUS` bit 0 (pressed = 1). `LEDS`: safety LED and the R/G/B colours
    (pin 41 must be red). `BUZZER = 250`: 4 kHz tone.
 
-## Hardware checks still open
+## Hardware status (rev A, 2026-12-08)
 
-Nothing has run on hardware; no board is fitted yet.
+- The 12 MHz oscillator was fitted backwards and is dead (pin 35 stuck): use the default
+  internal-oscillator build. It measured 48.13–48.15 MHz at room temperature (+0.3 %).
+- Proven on the board with the bring-up build: configuration from flash in 49 ms, SPI link
+  0/4000 errors at 1 and 7.8 MHz, MOSI = pin 14 / MISO = pin 17.
+- After configuring, the iCE40 leaves the flash in deep power-down: a reflash tool must send
+  RES (`0xAB`) before any other command.
+
+## Hardware checks still open
 
 - **MOSI/MISO pins:** the constraints use MOSI = pin 14 and MISO = pin 17, following the
   schematic correction (the first hand-off doc had them swapped). Confirm with the ID read.

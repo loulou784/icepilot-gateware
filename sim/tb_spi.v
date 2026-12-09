@@ -5,6 +5,8 @@ module tb_spi;
 `include "tb_common.vh"
 
     reg [15:0] v, w;
+    reg [31:0] c0, c1;
+    real       t0, t1, cyc;
     reg [7:0]  b0, b1, b2, b3, d;
     integer i;
 
@@ -24,11 +26,29 @@ module tb_spi;
         $display("ID = %s", {b0, b1, b2, b3});
         check(miso_pin === 1'bz, "MISO not Hi-Z after transaction");
 
-        rd16(7'h02, v); check(v == 16'h0200, "VERSION != 0x0200");
+        rd16(7'h02, v); check(v == 16'h0201, "VERSION != 0x0201");
+        rd16(7'h04, v); check(v[4] == 1'b1, "STATUS.CLK_INTERNAL != 1");
         rd16(7'h0F, v); check(v == 16'hB1D0, "BUILD_ID");
         rd16(7'h05, v); check(v == 16'h0000, "CONTROL reset");
         rd16(7'h06, v); check(v == 16'h0001, "LEDS reset");
         rd16(7'h40, v); check(v == 16'h0000, "reserved reads non-zero");
+
+        // CLK_CNT: two snapshots 100 us apart count 4800 clocks (+-2 for the
+        // CS synchroniser and the random start phase)
+        @(posedge clk); #1;
+        t0 = $realtime; rd_clk(c0);
+        #(100000 - ($realtime - t0));
+        t1 = $realtime; rd_clk(c1);
+        cyc = (t1 - t0) / 20.83333;
+        $display("CLK_CNT %0d -> %0d: %0d clocks in %0.1f ns (%0.1f expected)", c0, c1, c1 - c0, t1 - t0, cyc);
+        check((c1 - c0) >= 4798 && (c1 - c0) <= 4802, "CLK_CNT delta");
+        check(c0 != 32'd0, "CLK_CNT not running");
+        // FPGA_IRQ reference = clock counter bit 22
+        check(clk_ref === dut.clk_cnt[22], "clk_ref != clk_cnt[22]");
+        force dut.clk_cnt = 32'h003F_FFFE;
+        @(posedge clk); release dut.clk_cnt;
+        repeat (3) @(posedge clk);
+        check(clk_ref === 1'b1, "clk_ref does not toggle at bit 22");
 
         // scratch at random SCK/clock phases (first data word = tightest path)
         for (i = 0; i < 40; i = i + 1) begin

@@ -1,12 +1,13 @@
-// IcePilot rev A gateware core, protocol 2.0 (minimal): 16 x 50 Hz PWM,
-// PPM decoder, safety button, LEDs, buzzer. Register map: docs/spi-protocol.md.
+// IcePilot rev A gateware core, protocol 2.1: 16 x 50 Hz PWM, PPM decoder,
+// safety button, LEDs, buzzer, clock counter. Register map: docs/spi-protocol.md.
 // Technology-independent; the top level adds the PLL, I/O and RGB driver.
 `default_nettype none
 
 module icepilot_core #(
     parameter [15:0] BUILD_ID = 16'h0000,
     parameter        WDT_MS   = 100,       // watchdog timeout
-    parameter        FRAME_US = 20000      // PWM frame (50 Hz)
+    parameter        FRAME_US = 20000,     // PWM frame (50 Hz)
+    parameter        CLK_INTERNAL = 1'b1   // 1 = SB_HFOSC, 0 = 12 MHz pad + PLL (STATUS bit 4)
 ) (
     input  wire        clk,                // 48 MHz
     input  wire        rst,
@@ -23,9 +24,27 @@ module icepilot_core #(
     input  wire        safety_pin,
     output wire        safety_led,
     output reg         buzzer,
-    output wire [2:0]  rgb_on              // {b, g, r}
+    output wire [2:0]  rgb_on,             // {b, g, r}
+    output wire        clk_ref             // clk / 2^23 (5.72 Hz at 48 MHz), for FPGA_IRQ
 );
-    localparam [15:0] VERSION = 16'h0200;
+    localparam [15:0] VERSION = 16'h0201;
+
+    // =================================================================
+    // Clock counter: free-running count of core clock cycles. It is copied
+    // into clk_snap when CS falls, so CLK_CNT_LO/HI read in one transaction
+    // are one consistent 32-bit value, taken at the start of the transaction.
+    // The Pi compares two snapshots with its own clock to measure the core
+    // clock (the internal oscillator is only good to a few percent).
+    reg [31:0] clk_cnt  = 32'd0;
+    reg [31:0] clk_snap = 32'd0;
+    reg [2:0]  cs_c     = 3'b111;
+    always @(posedge clk) begin
+        clk_cnt <= clk_cnt + 32'd1;
+        cs_c    <= {cs_c[1:0], spi_cs_n};
+        if (cs_c[2] & ~cs_c[1])
+            clk_snap <= clk_cnt;
+    end
+    assign clk_ref = clk_cnt[22];
 
     // =================================================================
     // Time base: 1 MHz and 1 kHz strobes
@@ -261,7 +280,7 @@ module icepilot_core #(
     // =================================================================
     // Read path. rd_q is captured by the SPI shift register at the end of the
     // cycle after the fetch edge.
-    wire [15:0] status = {12'd0, written, servo_oe, wdt_tripped, safety_sw};
+    wire [15:0] status = {11'd0, CLK_INTERNAL, written, servo_oe, wdt_tripped, safety_sw};
     // Readable registers 0x00..0x3F as one flat vector (0x40..0x7F read 0).
     wire [64*16-1:0] rf;
     genvar ri;
@@ -275,6 +294,8 @@ module icepilot_core #(
             else if (ri == 7'h05)               assign rf[ri*16 +: 16] = {15'd0, out_en};
             else if (ri == 7'h06)               assign rf[ri*16 +: 16] = {12'd0, leds};
             else if (ri == 7'h07)               assign rf[ri*16 +: 16] = buz_period;
+            else if (ri == 7'h08)               assign rf[ri*16 +: 16] = clk_snap[15:0];
+            else if (ri == 7'h09)               assign rf[ri*16 +: 16] = clk_snap[31:16];
             else if (ri == 7'h0F)               assign rf[ri*16 +: 16] = BUILD_ID;
             else if (ri >= 7'h10 && ri <= 7'h1F) assign rf[ri*16 +: 16] = ch_val[(ri-16)*16 +: 16];
             else if (ri == 7'h20)               assign rf[ri*16 +: 16] = {rc_frames, 3'd0, rc_count};
