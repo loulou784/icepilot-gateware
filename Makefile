@@ -94,7 +94,7 @@ $(BUILD)/blink.bin: $(BUILD)/blink.asc
 	icepack $< $@
 
 # ---------------------------------------------------------------- simulation
-TESTS := tb_spi tb_pwm tb_wdt tb_ppm tb_notify
+TESTS := tb_spi tb_pwm tb_wdt tb_ppm tb_notify tb_breathe
 
 sim: $(addprefix $(BUILD)/,$(addsuffix .pass,$(TESTS)))
 	@echo "All $(words $(TESTS)) testbenches passed."

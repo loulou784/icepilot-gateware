@@ -3,7 +3,7 @@
 Gateware for the Lattice **iCE5LP4K-SG48** on the IcePilot rev A HAT (Raspberry Pi 4,
 ArduPilot on Linux or QNX SDP 8). The hardware is described in
 `icepilot-rev-a-hardware.md`; the Pi ↔ FPGA interface contract is
-[`docs/spi-protocol.md`](docs/spi-protocol.md) (**protocol 2.1, minimal**). The ArduPilot
+[`docs/spi-protocol.md`](docs/spi-protocol.md) (**protocol 2.2, minimal**). The ArduPilot
 driver is `libraries/AP_IcePilot` (branch `icepilot` of `loulou784/ardupilot`), which
 embeds `build/icepilot.bin` and `build/icepilot.id`.
 
@@ -15,11 +15,11 @@ What it does:
 | Clock measurement | 32-bit core-clock counter `CLK_CNT` (snapshot at CS↓), `STATUS.CLK_INTERNAL`; `FPGA_IRQ` = clock / 2²³ (5.72 Hz) as a reference. The driver scales all times by the measured clock |
 | SPI slave | Pi SPI6 CE0, mode 0, ≤ 8 MHz, 16-bit little-endian registers, auto-increment. MOSI = pin 14, MISO = pin 17 (Hi-Z while CS is high) |
 | Servo outputs | 16 channels, fixed 50 Hz PWM, width in µs (0 = no pulse) |
-| `SERVO_OE` | low until the Pi has written a channel value **and** set `CONTROL.OUT_EN` |
-| Watchdog | 100 ms without a channel write → all pulses stop until the next write |
+| `SERVO_OE` | low until the Pi has written a channel value **and** set `CONTROL.OUT_EN`, and while the watchdog is tripped |
+| Watchdog | 100 ms without a channel write → all pulses stop and `SERVO_OE` drops until the next write |
 | RC input | PPM decoded in the FPGA, up to 16 channels, channel count + frame counter |
 | Safety button | 16 ms debounce, readable in `STATUS` |
-| Safety LED, RGB LED | on/off from the `LEDS` register. RGB via `SB_RGB_DRV` + `SB_LED_DRV_CUR`, red 12 mA, green 8 mA, blue 4 mA |
+| Safety LED, RGB LED | on/off from the `LEDS` register. With no commands (before the first channel write, or watchdog tripped) the safety LED breathes, ~3 s cycle, and the RGB LED and buzzer are off. RGB via `SB_RGB_DRV` + `SB_LED_DRV_CUR`, red 12 mA, green 8 mA, blue 4 mA |
 | Buzzer | 50 % square wave at the period in `BUZZER` (100 Hz–20 kHz); silent otherwise, never left high |
 
 Not in protocol 2.x: DShot/OneShot, per-bank rates, GPIO or capture modes, SBUS/CRSF
@@ -77,12 +77,12 @@ make sim
 - `make blink` → `build/blink.bin`.
 - `make sim` runs every testbench (about 5 minutes; `make -j5 sim` runs them in parallel).
 
-Current results (protocol 2.1, yosys 0.71, nextpnr 0.11.1):
+Current results (protocol 2.2, yosys 0.71, nextpnr 0.11.1):
 
 | Build | Logic cells | Seed | Fmax | VERSION BUILD_ID |
 |---|---|---|---|---|
-| `make` (SB_HFOSC) | 1997 / 3520 (56 %) | 2 (seed 1: 49.2 MHz) | 50.95 MHz | `0201 7049` |
-| `make pll` | 2004 / 3520 (56 %) | 1 | 50.99 MHz | `0201 b7de` |
+| `make` (SB_HFOSC) | 2203 / 3520 (62 %) | 1 | 53.49 MHz | `0202 4929` |
+| `make pll` | 2152 / 3520 (61 %) | 3 | 53.66 MHz | `0202 c7e3` |
 
 Both use 27 / 39 I/O, no EBR, and the RGB_DRV and LED_DRV_CUR.
 
@@ -90,11 +90,12 @@ Both use 27 / 39 I/O, no EBR, and the RGB_DRV and LED_DRV_CUR.
 
 | Test | Checks |
 |---|---|
-| `tb_spi` | ID burst reads `ICEP`, VERSION 0x0201/BUILD_ID/reset values, `STATUS.CLK_INTERNAL`, `CLK_CNT` counts 4800 ± 2 clocks between two reads 100 µs apart, `FPGA_IRQ` = counter bit 22, 40 SCRATCH write/read pairs at random SCK phase against the 48 MHz clock (8 MHz, MISO sampled 5 ns before SCK rises, 8 ns pad delay modelled), 16-register burst write + read-back, MISO Hi-Z when CS is high, half-register writes discarded, read-only registers ignore writes, 1 MHz operation |
+| `tb_spi` | ID burst reads `ICEP`, VERSION 0x0202/BUILD_ID/reset values, `STATUS.CLK_INTERNAL`, `CLK_CNT` counts 4800 ± 2 clocks between two reads 100 µs apart, `FPGA_IRQ` = counter bit 22, 40 SCRATCH write/read pairs at random SCK phase against the 48 MHz clock (8 MHz, MISO sampled 5 ns before SCK rises, 8 ns pad delay modelled), 16-register burst write + read-back, MISO Hi-Z when CS is high, half-register writes discarded, read-only registers ignore writes, 1 MHz operation |
 | `tb_pwm` | `SERVO_OE` held low until values are written, pulse widths 1000/1500/2000 µs (±10 ns), 20 000 µs period, all channels start together, value 0 never pulses, `OUT_EN = 0` drops `SERVO_OE` |
-| `tb_wdt` | not tripped before the first write, trips 100–101 ms after the last channel write, `STATUS` bits, no pulses while tripped, resumes after a write |
+| `tb_wdt` | not tripped before the first write, trips 100–101 ms after the last channel write, `STATUS` bits, no pulses and `SERVO_OE` low while tripped, both resume after a write |
 | `tb_ppm` | 8-channel PPM of both polarities, 16 channels, values ±1 µs, channel count and frame counter (published 2.7 ms after the frame's last edge), a frame with an out-of-range slot is rejected and the next good one is counted |
-| `tb_notify` | button debounce (bounce and 5 ms glitch filtered), LED/RGB pins and read-back, buzzer 250 µs period at 50 %, silent at 0 and out-of-range periods |
+| `tb_notify` | button debounce (bounce and 5 ms glitch filtered), LED/RGB pins (after a channel write) and read-back, buzzer 250 µs period at 50 %, silent at 0 and out-of-range periods |
+| `tb_breathe` | safety LED breathes before the first write (dim → ~25 % → ≥ 90 % → dark over one fade, 1 ms steps), follows `LEDS` while writes arrive, breathes again and `SERVO_OE` low after a watchdog trip; RGB LED off and buzzer silent with no commands, back after a write |
 
 ## Flashing (hardware doc §5)
 

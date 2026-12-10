@@ -26,7 +26,7 @@ module tb_spi;
         $display("ID = %s", {b0, b1, b2, b3});
         check(miso_pin === 1'bz, "MISO not Hi-Z after transaction");
 
-        rd16(7'h02, v); check(v == 16'h0201, "VERSION != 0x0201");
+        rd16(7'h02, v); check(v == 16'h0202, "VERSION != 0x0202");
         rd16(7'h04, v); check(v[4] == 1'b1, "STATUS.CLK_INTERNAL != 1");
         rd16(7'h0F, v); check(v == 16'hB1D0, "BUILD_ID");
         rd16(7'h05, v); check(v == 16'h0000, "CONTROL reset");

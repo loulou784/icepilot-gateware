@@ -1,4 +1,4 @@
-// IcePilot rev A gateware core, protocol 2.1: 16 x 50 Hz PWM, PPM decoder,
+// IcePilot rev A gateware core, protocol 2.2: 16 x 50 Hz PWM, PPM decoder,
 // safety button, LEDs, buzzer, clock counter. Register map: docs/spi-protocol.md.
 // Technology-independent; the top level adds the PLL, I/O and RGB driver.
 `default_nettype none
@@ -7,6 +7,7 @@ module icepilot_core #(
     parameter [15:0] BUILD_ID = 16'h0000,
     parameter        WDT_MS   = 100,       // watchdog timeout
     parameter        FRAME_US = 20000,     // PWM frame (50 Hz)
+    parameter        BREATHE_MS = 6,       // safety LED fade: ms per brightness step (255 steps each way)
     parameter        CLK_INTERNAL = 1'b1   // 1 = SB_HFOSC, 0 = 12 MHz pad + PLL (STATUS bit 4)
 ) (
     input  wire        clk,                // 48 MHz
@@ -27,7 +28,7 @@ module icepilot_core #(
     output wire [2:0]  rgb_on,             // {b, g, r}
     output wire        clk_ref             // clk / 2^23 (5.72 Hz at 48 MHz), for FPGA_IRQ
 );
-    localparam [15:0] VERSION = 16'h0201;
+    localparam [15:0] VERSION = 16'h0202;
 
     // =================================================================
     // Clock counter: free-running count of core clock cycles. It is copied
@@ -135,8 +136,10 @@ module icepilot_core #(
         end
     end
 
+    // SERVO_OE also drops while the watchdog is tripped, so the translators
+    // put the header pins in Hi-Z when the Pi stops sending (2.2).
     always @(posedge clk)
-        servo_oe <= ~rst & out_en & written;
+        servo_oe <= ~rst & out_en & written & ~wdt_tripped;
 
     // =================================================================
     // PWM: one shared microsecond frame counter, all pulses start together.
@@ -261,19 +264,78 @@ module icepilot_core #(
 
     // =================================================================
     // LEDs and buzzer
-    assign safety_led = leds[0];
-    assign rgb_on     = leds[3:1];
-
-    reg [13:0] bc;
-    wire       bvalid = (buz_period >= 16'd50) && (buz_period <= 16'd10000);
+    // With no commands (no CH write yet, or the watchdog tripped) the FPGA
+    // shows only that it is alive: the RGB LED is off, the buzzer silent and
+    // the safety LED breathes; LEDS and BUZZER apply again with the next CH
+    // write (2.2).
+    // Safety LED: LEDS bit 0 while the Pi is sending channel values. With no
+    // commands it breathes on its own: brightness ramps 0..255..0, BREATHE_MS per step (~3 s cycle), the
+    // duty is brightness squared so the fade looks even, PWM at ~1 kHz (2.2).
+    // The square is kept incrementally, (b+1)^2 = b^2 + (2b+1) and
+    // (b-1)^2 = b^2 - (2b-1), as a multiplier does not meet 48 MHz.
+    wire       no_cmd = ~written | wdt_tripped;
+    reg  [7:0] br;
+    reg        br_down;
+    reg  [3:0] br_ms;
+    reg  [9:0] led_pwm;            // us within the ~1 ms PWM period
+    reg  [9:0] led_duty;
+    reg        led_q;
+    reg [15:0] br_sq;              // br * br
+    reg  [8:0] br_odd;             // 2*br + 1
+    reg  [8:0] br_odd_m2;          // 2*br - 1, registered (br changes every few ms)
     always @(posedge clk) begin
-        if (rst || !bvalid) begin
+        led_duty  <= br_sq[15:6];
+        br_odd_m2 <= br_odd - 9'd2;
+        if (rst) begin
+            br      <= 8'd0;
+            br_sq   <= 16'd0;
+            br_odd  <= 9'd1;
+            br_down <= 1'b0;
+            br_ms   <= 4'd0;
+            led_pwm <= 10'd0;
+            led_q   <= 1'b0;
+        end else begin
+            if (us_tick) led_pwm <= led_pwm + 10'd1;
+            if (ms_tick) begin
+                if (br_ms == BREATHE_MS - 1) begin
+                    br_ms <= 4'd0;
+                    if (br_down) begin
+                        if (br == 8'd1) br_down <= 1'b0;
+                        br     <= br - 8'd1;
+                        br_sq  <= br_sq - {7'd0, br_odd_m2};
+                        br_odd <= br_odd_m2;
+                    end else begin
+                        if (br == 8'd254) br_down <= 1'b1;
+                        br     <= br + 8'd1;
+                        br_sq  <= br_sq + {7'd0, br_odd};
+                        br_odd <= br_odd + 9'd2;
+                    end
+                end else
+                    br_ms <= br_ms + 4'd1;
+            end
+            led_q <= no_cmd ? (led_pwm < led_duty) : leds[0];
+        end
+    end
+    assign safety_led = led_q;
+    assign rgb_on     = no_cmd ? 3'b000 : leds[3:1];
+
+    // The enable and period - 1 are registered (one clock late, harmless) to
+    // keep the period compares and the no-command gate off one path.
+    reg [13:0] bc;
+    reg        buz_en;
+    reg [13:0] buz_last;           // buz_period - 1 (< 10000 when enabled)
+    reg [13:0] buz_half;           // buz_period / 2
+    always @(posedge clk) begin
+        buz_en   <= ~rst & ~no_cmd & (buz_period >= 16'd50) & (buz_period <= 16'd10000);
+        buz_last <= buz_period[13:0] - 14'd1;
+        buz_half <= buz_period[14:1];
+        if (!buz_en) begin
             bc     <= 14'd0;
             buzzer <= 1'b0;
         end else begin
             if (us_tick)
-                bc <= ({2'b00, bc} >= buz_period - 16'd1) ? 14'd0 : bc + 14'd1;
-            buzzer <= ({2'b00, bc} < {1'b0, buz_period[15:1]});
+                bc <= (bc >= buz_last) ? 14'd0 : bc + 14'd1;
+            buzzer <= (bc < buz_half);
         end
     end
 

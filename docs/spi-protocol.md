@@ -1,6 +1,6 @@
 # IcePilot rev A — Pi ↔ FPGA SPI protocol
 
-**Protocol version 2.1** (`VERSION` register = `0x0201`). Minimal feature set.
+**Protocol version 2.2** (`VERSION` register = `0x0202`). Minimal feature set.
 
 This file is the interface contract between the IcePilot gateware (this repository) and
 the ArduPilot drivers (`libraries/AP_IcePilot`, used by the Linux and QNX HALs).
@@ -9,7 +9,8 @@ wrong. Every change goes in the [changelog](#changelog) at the end.
 
 Scope of 2.x: 16 PWM outputs at a fixed 50 Hz, PPM input decoded in the FPGA, safety
 button, safety LED, RGB LED on/off, buzzer tone, and (2.1) a clock counter and clock
-reference so the Pi can measure the FPGA clock. Nothing else (no DShot, OneShot, GPIO,
+reference so the Pi can measure the FPGA clock. (2.2) The watchdog also drops `SERVO_OE`,
+and while no commands arrive the safety LED breathes, the RGB LED is off and the buzzer silent. Nothing else (no DShot, OneShot, GPIO,
 capture, FIFOs or interrupts).
 
 ---
@@ -74,7 +75,7 @@ Write SCRATCH     : 03 EF BE                           (SCRATCH = 0xBEEF)
 | Bit | Name | Meaning |
 |---|---|---|
 | 0 | `SAFETY_SW` | debounced safety button, **1 = pressed** |
-| 1 | `WDT_TRIPPED` | no `CH` write for 100 ms: all pulses stopped |
+| 1 | `WDT_TRIPPED` | no `CH` write for 100 ms: all pulses stopped and `SERVO_OE` low (2.2) |
 | 2 | `SERVO_OE` | actual `SERVO_OE` pin state |
 | 3 | `VALUES_WRITTEN` | at least one `CH` write since configuration |
 | 4 | `CLK_INTERNAL` | 1 = core clock from the internal oscillator (`SB_HFOSC`), 0 = 12 MHz oscillator + PLL (2.1) |
@@ -92,13 +93,15 @@ read (an unconfigured FPGA leaves MISO floating high).
 - A value written in the middle of a pulse changes that pulse's end, but never creates a
   second pulse in the same frame.
 - **`SERVO_OE`** (pin 13, enables both TXS0108E translators) is high only when
-  `CONTROL.OUT_EN` = 1 **and** a `CH` register has been written since configuration.
+  `CONTROL.OUT_EN` = 1 **and** a `CH` register has been written since configuration
+  **and** the watchdog has not tripped (2.2).
   It is low after configuration, so the header pins are Hi-Z until the Pi has written
   values and enabled the outputs. Recommended order: write `CH1..16`, then `CONTROL = 1`.
 - **Watchdog:** once a `CH` register has been written, if no `CH` write arrives for 100 ms
-  (between 100 and 101 ms), all outputs go low (no pulses), and `STATUS.WDT_TRIPPED` = 1.
-  `SERVO_OE` stays as it is. The next `CH` write clears the trip, and pulses resume at
-  the next frame. Write all 16 `CH` registers every loop (one 33-byte burst).
+  (between 100 and 101 ms), all outputs go low (no pulses), `SERVO_OE` goes low so the
+  header pins are Hi-Z (2.2; 2.0–2.1 left it as it was), and `STATUS.WDT_TRIPPED` = 1.
+  The next `CH` write clears the trip: `SERVO_OE` returns at once (if `OUT_EN` = 1),
+  with the outputs low until pulses resume at the next frame. Write all 16 `CH` registers every loop (one 33-byte burst).
 
 ## 5. RC input (PPM)
 
@@ -123,9 +126,17 @@ read (an unconfigured FPGA leaves MISO floating high).
   logic (hold ≥ 1 s to toggle, `BRD_SAFETYOPTION`) is in the driver. The gateware does
   not gate the outputs on safety, so the driver writes 0 to the channels it must keep
   quiet while safety is on.
-- **Safety LED** (pin 32): `LEDS` bit 0. The reset value is on, which shows the gateware is
-  configured before ArduPilot starts. The driver makes the patterns (blink while safety
-  on, solid when off) by writing `LEDS`.
+- **Safety LED** (pin 32): while `CH` writes arrive, `LEDS` bit 0 (reset value on). The
+  driver makes the patterns (blink while safety on, solid when off) by writing `LEDS`.
+  With no commands, that is before the first `CH` write or while the watchdog is tripped,
+  the gateware fades the LED in and out by itself (2.2): brightness 0 → full → 0 in
+  255 steps of 6 ms each way (~3 s cycle), duty = brightness², ~1 kHz PWM. It shows the
+  gateware is configured and waiting, and that a running autopilot has stopped sending.
+- **No commands** (2.2): before the first `CH` write and while the watchdog is tripped, the
+  RGB LED is off and the buzzer silent, whatever `LEDS` and `BUZZER` hold, so a stopped
+  autopilot leaves no stale status colour or tone. The registers keep their values (they
+  read back as written) and apply again from the next `CH` write. Write a `CH` register
+  first to light the RGB LED or sound the buzzer.
 - **RGB LED** (pins 41/40/39 = red/green/blue): `LEDS` bits 1–3, on/off only. `SB_RGB_DRV`
   constant-current sinks at fixed currents: red 12 mA, green 8 mA, blue 4 mA (hardware
   doc §10 limits).
@@ -190,4 +201,5 @@ reflash sequence is in the hardware doc §5.
 |---|---|---|
 | 2026-11-22 | 1.0 | First version (full IOMCU-like feature set). Not implemented. |
 | 2026-11-22 | 2.0 | **Replaces 1.0.** Simplified to the minimum: fixed 50 Hz PWM on 16 channels, PPM decoded in the FPGA, button/LEDs/buzzer. New register map. MOSI = FPGA pin 14, MISO = pin 17 (corrected from the schematic). |
+| 2026-12-09 | 2.2 | The watchdog also drops `SERVO_OE` (header pins Hi-Z) until the next `CH` write. While no commands arrive (before the first `CH` write and while the watchdog is tripped) the safety LED breathes (fades in and out, ~3 s), the RGB LED is off and the buzzer silent; `LEDS` and `BUZZER` apply otherwise. Registers unchanged. |
 | 2026-12-08 | 2.1 | Core clock from the internal oscillator by default (rev A's 12 MHz oscillator is dead); PLL build kept as an option. New `CLK_CNT_LO/HI` (0x08–0x09), `STATUS.CLK_INTERNAL` (bit 4), `FPGA_IRQ` = clock / 2²³ reference. `BUILD_ID` is a hash of the sources. §8 clock measurement, §9 version check. A 2.0 driver that rejects STATUS values with reserved bits set must accept bit 4. |

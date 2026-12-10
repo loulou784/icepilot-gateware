@@ -9,7 +9,7 @@ module tb_notify;
 
     initial begin
         reset_dut;
-        check(led == 1'b1 && rgb == 3'b000, "LED reset state");
+        check(rgb == 3'b000, "RGB reset state");
 
         // button with 3 ms of contact bounce, then held
         for (i = 0; i < 6; i = i + 1) begin sw = ~sw; #500_000; end
@@ -23,7 +23,9 @@ module tb_notify;
         sw = 1'b0; #20_000_000;
         rd16(7'h04, v); check(v[0] == 1'b0, "button release not reported");
 
-        // LEDs
+        // LEDs: LEDS drives the safety LED once channel values arrive
+        wr16(7'h10, 16'd1500);
+        #2_000;
         wr16(7'h06, 16'h000E);
         check(led == 1'b0 && rgb == 3'b111, "LEDS = 0x0E");
         wr16(7'h06, 16'h0003);

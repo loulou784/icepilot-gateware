@@ -1,6 +1,6 @@
 `timescale 1ns/1fs
 // Watchdog: 100 ms after the last CH write all pulses stop, STATUS shows it,
-// the next CH write resumes.
+// SERVO_OE drops, the next CH write resumes both.
 module tb_wdt;
 `include "tb_common.vh"
 
@@ -27,7 +27,8 @@ module tb_wdt;
         check((t_trip - t_last) >= 100e6 && (t_trip - t_last) <= 101.1e6, "trip time not 100..101 ms");
         rd16(7'h04, v);
         check(v[1] == 1'b1, "STATUS.WDT_TRIPPED not set");
-        check(v[2] == 1'b1, "SERVO_OE dropped on trip");
+        check(v[2] == 1'b0, "SERVO_OE not dropped on trip");
+        check(servo_oe == 1'b0, "SERVO_OE pin not low on trip");
 
         // no pulses while tripped
         pulses = 0;
@@ -38,6 +39,7 @@ module tb_wdt;
         // a CH write resumes output
         wr16(7'h10, 16'd1500);
         rd16(7'h04, v); check(v[1] == 1'b0, "trip not cleared by CH write");
+        check(v[2] == 1'b1 && servo_oe == 1'b1, "SERVO_OE not back after CH write");
         #25_000_000;
         check(pulses >= 1, "pulses did not resume");
 
