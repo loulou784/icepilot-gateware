@@ -13,7 +13,7 @@ an autopilot needs no FPGA tools.
 | Project | Submodule | Driver | Use |
 |---|---|---|---|
 | [ArduPilot fork](https://github.com/loulou784/ardupilot), branch `qnx-shared-gateware` | `modules/icepilot-gateware` | `libraries/AP_IcePilot` | embeds the bitstream, and rewrites the FPGA's flash at startup if the FPGA reports another `VERSION` or `BUILD_ID` |
-| [PX4 fork](https://github.com/loulou784/PX4-Autopilot), branch `qnx` | `boards/icepilot/hat/icepilot_fpga/gateware` | `boards/icepilot/hat/icepilot_fpga` | warns at startup if the FPGA reports another `VERSION` or `BUILD_ID`. It does not write the flash |
+| [PX4 fork](https://github.com/loulou784/PX4-Autopilot), branch `qnx` | `boards/icepilot/hat/icepilot_fpga/gateware` | `boards/icepilot/hat/icepilot_fpga` | has `icepilot.bin` built in, and writes it to the flash at startup if the FPGA reports another `VERSION` or `BUILD_ID`. The CAN driver must be stopped for that, because it uses the same SPI bus |
 
 To release a change:
 
