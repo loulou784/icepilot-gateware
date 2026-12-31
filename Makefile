@@ -4,11 +4,15 @@
 #                                        for rev A boards (their 12 MHz oscillator is dead)
 #   make pll     build/icepilot_pll.bin  core clock from the 12 MHz oscillator + PLL
 #   make blink   build/blink.bin         bring-up blink bitstream (12 MHz, no PLL)
+#   make osctest build/osctest.bin       12 MHz oscillator test (bringup/osctest_top.v,
+#                                        read with icepilot-osctest on the Pi)
 #   make sim     run all iverilog testbenches
+#   make prebuilt        build both designs and copy them to prebuilt/
+#   make check-prebuilt  check that prebuilt/ belongs to the sources (needs no FPGA tools)
 #   make clean
 #
 # Each bitstream comes with a .id file, "VERSION BUILD_ID" in hex, that the
-# ArduPilot driver compares with the FPGA's registers to decide whether to reflash.
+# ArduPilot and PX4 drivers compare with the FPGA's registers.
 #
 # Tools: yosys, nextpnr-ice40, icepack, iverilog/vvp.
 # The OSS CAD Suite in ~/.local/opt/oss-cad-suite is used if present.
@@ -38,7 +42,7 @@ build_id = $(shell (cat $(TOP_SRC) $(PCF); echo "$(1)") | sha1sum | cut -c1-4)
 BUILD_ID_HFOSC := $(call build_id,HFOSC)
 BUILD_ID_PLL   := $(call build_id,PLL)
 
-.PHONY: all pll blink sim clean report report-pll
+.PHONY: all pll blink osctest sim clean report report-pll prebuilt check-prebuilt
 all: $(BUILD)/icepilot.bin $(BUILD)/icepilot.id report
 pll: $(BUILD)/icepilot_pll.bin $(BUILD)/icepilot_pll.id report-pll
 
@@ -93,8 +97,26 @@ $(BUILD)/blink.asc: $(BUILD)/blink.json $(PCF)
 $(BUILD)/blink.bin: $(BUILD)/blink.asc
 	icepack $< $@
 
+# ---------------------------------------------------------------- oscillator test
+OSCTEST_SRC := bringup/osctest_top.v rtl/spi_slave.v
+BUILD_ID_OSCTEST = $(shell cat $(OSCTEST_SRC) $(PCF) | sha1sum | cut -c1-4)
+
+osctest: $(BUILD)/osctest.bin
+	@grep -E "Max frequency for clock" $(BUILD)/nextpnr-osctest.log | tail -n 3
+	@echo "---- osctest: VERSION BUILD_ID = F001 $(BUILD_ID_OSCTEST)"
+
+$(BUILD)/osctest.json: $(OSCTEST_SRC) $(PCF) | $(BUILD)
+	yosys -q -l $(BUILD)/yosys-osctest.log -p "read_verilog -DBUILD_ID=16'h$(BUILD_ID_OSCTEST) $(OSCTEST_SRC); \
+	    synth_ice40 -top osctest_top -json $@"
+
+$(BUILD)/osctest.asc: $(BUILD)/osctest.json $(PCF) scripts/pnr-sweep.sh
+	scripts/pnr-sweep.sh $< $@ $(PCF) $(FREQ_TARGET) $(BUILD)/nextpnr-osctest $(SEEDS)
+
+$(BUILD)/osctest.bin: $(BUILD)/osctest.asc
+	icepack $< $@
+
 # ---------------------------------------------------------------- simulation
-TESTS := tb_spi tb_pwm tb_wdt tb_ppm tb_notify tb_breathe
+TESTS := tb_spi tb_pwm tb_wdt tb_ppm tb_notify tb_breathe tb_osctest
 
 sim: $(addprefix $(BUILD)/,$(addsuffix .pass,$(TESTS)))
 	@echo "All $(words $(TESTS)) testbenches passed."
@@ -102,11 +124,27 @@ sim: $(addprefix $(BUILD)/,$(addsuffix .pass,$(TESTS)))
 $(BUILD)/%.vvp: sim/%.v sim/tb_common.vh $(CORE_SRC) | $(BUILD)
 	iverilog -g2005 -Wall -Wno-timescale -I sim -o $@ $< $(CORE_SRC)
 
+# the oscillator test has its own top level, and models of the iCE40 primitives
+$(BUILD)/tb_osctest.vvp: sim/tb_osctest.v $(OSCTEST_SRC) | $(BUILD)
+	iverilog -g2012 -Wno-timescale -DBUILD_ID=16\'hB1D0 -I sim -o $@ $^
+
 $(BUILD)/%.pass: $(BUILD)/%.vvp
 	@echo "== $*"
 	@cd $(BUILD) && vvp -n $*.vvp | tee $*.log
 	@grep -q "^PASS" $(BUILD)/$*.log && ! grep -q "^FAIL" $(BUILD)/$*.log
 	@touch $@
+
+# ---------------------------------------------------------------- prebuilt files
+# prebuilt/ holds the bitstreams that ArduPilot and PX4 use, so that they need no FPGA tools.
+prebuilt: all pll
+	mkdir -p $@
+	cp $(addprefix $(BUILD)/,icepilot.bin icepilot.id icepilot_pll.bin icepilot_pll.id) $@/
+
+check-prebuilt:
+	@[ "$$(cat prebuilt/icepilot.id)" = "$(VERSION) $(BUILD_ID_HFOSC)" ] && \
+	 [ "$$(cat prebuilt/icepilot_pll.id)" = "$(VERSION) $(BUILD_ID_PLL)" ] && \
+	 echo "prebuilt/ matches the sources" || \
+	 { echo "prebuilt/ is not from these sources: run make prebuilt"; exit 1; }
 
 clean:
 	rm -rf $(BUILD)

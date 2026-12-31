@@ -1,11 +1,27 @@
 # IcePilot rev A gateware
 
-Gateware for the Lattice **iCE5LP4K-SG48** on the IcePilot rev A HAT (Raspberry Pi 4,
-ArduPilot on Linux or QNX SDP 8). The hardware is described in
-`icepilot-rev-a-hardware.md`; the Pi ↔ FPGA interface contract is
-[`docs/spi-protocol.md`](docs/spi-protocol.md) (**protocol 2.2, minimal**). The ArduPilot
-driver is `libraries/AP_IcePilot` (branch `icepilot` of `loulou784/ardupilot`), which
-embeds `build/icepilot.bin` and `build/icepilot.id`.
+Gateware for the Lattice **iCE5LP4K-SG48** FPGA on the [IcePilot](https://github.com/loulou784/IcePilot)
+rev A HAT for the Raspberry Pi 4. The FPGA is the I/O and safety coprocessor of the autopilot.
+The same gateware serves ArduPilot (Linux or QNX) and PX4 (QNX). The Pi ↔ FPGA interface
+contract is [`docs/spi-protocol.md`](docs/spi-protocol.md) (**protocol 2.2, minimal**).
+
+## Projects that use it
+
+Both have this repository as a git submodule and take the files in `prebuilt/`, so building
+an autopilot needs no FPGA tools.
+
+| Project | Submodule | Driver | Use |
+|---|---|---|---|
+| [ArduPilot fork](https://github.com/loulou784/ardupilot), branch `qnx-shared-gateware` | `modules/icepilot-gateware` | `libraries/AP_IcePilot` | embeds the bitstream, and rewrites the FPGA's flash at startup if the FPGA reports another `VERSION` or `BUILD_ID` |
+| [PX4 fork](https://github.com/loulou784/PX4-Autopilot), branch `qnx` | `boards/icepilot/hat/icepilot_fpga/gateware` | `boards/icepilot/hat/icepilot_fpga` | warns at startup if the FPGA reports another `VERSION` or `BUILD_ID`. It does not write the flash |
+
+To release a change:
+
+1. Change the sources, and `VERSION` in `rtl/icepilot_core.v` with `docs/spi-protocol.md` if
+   the interface changes. The drivers accept any 2.x.
+2. Run `make sim`, then `make prebuilt`, and commit the sources and `prebuilt/` together.
+   `make check-prebuilt` tells if they belong together.
+3. Move the submodule to the new commit in both projects, in the same way.
 
 What it does:
 
@@ -29,13 +45,14 @@ never implemented, and its history is kept in git (`d9fbc7c`).
 ## Layout
 
 ```
-constraints/icepilot-rev-a.pcf   pin constraints (written from hardware doc §6 + schematic correction)
+constraints/icepilot-rev-a.pcf   pin constraints (from the schematic)
 docs/spi-protocol.md             interface contract (register map, timing, behaviour)
 rtl/icepilot_top.v               top level: SB_HFOSC (or PLL with ICEPILOT_PLL), reset, MISO SB_IO, RGB driver
 rtl/icepilot_core.v              registers, PWM, watchdog, PPM, button, LEDs, buzzer
 rtl/spi_slave.v                  oversampled mode-0 SPI slave
 rtl/blink_top.v                  bring-up blink bitstream (no PLL)
 sim/                             iverilog testbenches
+prebuilt/                        bitstreams and IDs for ArduPilot and PX4 (make prebuilt)
 scripts/pnr-sweep.sh             place and route with a seed sweep and a timing margin
 bringup/                         rev A bring-up sources (2026-12-08): icepilot_hfosc.v (first
                                  internal-oscillator top), icepilot_button_rgb_test.v (LED/button/
@@ -74,7 +91,9 @@ make sim
   48 MHz). It prints the utilisation, the seed and the Fmax.
 - `BUILD_ID` (register 0x0F) is 16 bits of a SHA-1 of the RTL, the constraints and the clock
   option, so any change to them gives a new ID, committed or not.
+- `make prebuilt` builds both designs and copies them to `prebuilt/`.
 - `make blink` → `build/blink.bin`.
+- `make osctest` → `build/osctest.bin`, a test of the 12 MHz oscillator.
 - `make sim` runs every testbench (about 5 minutes; `make -j5 sim` runs them in parallel).
 
 Current results (protocol 2.2, yosys 0.71, nextpnr 0.11.1):
@@ -96,8 +115,9 @@ Both use 27 / 39 I/O, no EBR, and the RGB_DRV and LED_DRV_CUR.
 | `tb_ppm` | 8-channel PPM of both polarities, 16 channels, values ±1 µs, channel count and frame counter (published 2.7 ms after the frame's last edge), a frame with an out-of-range slot is rejected and the next good one is counted |
 | `tb_notify` | button debounce (bounce and 5 ms glitch filtered), LED/RGB pins (after a channel write) and read-back, buzzer 250 µs period at 50 %, silent at 0 and out-of-range periods |
 | `tb_breathe` | safety LED breathes before the first write (dim → ~25 % → ≥ 90 % → dark over one fade, 1 ms steps), follows `LEDS` while writes arrive, breathes again and `SERVO_OE` low after a watchdog trip; RGB LED off and buzzer silent with no commands, back after a write |
+| `tb_osctest` | the oscillator test bitstream (`bringup/osctest_top.v`): counters of the three clocks, and a stopped 12 MHz oscillator |
 
-## Flashing (hardware doc §5)
+## Flashing
 
 The bitstream goes to the MX25L3233F config flash at address 0, programmed by the Pi
 over SPI6 with GPIO16 as chip select.
@@ -125,7 +145,7 @@ same (hold CRESET low while programming).
 2. **Blink:** flash `build/blink.bin`, pulse CRESET, check CDONE goes high. The safety LED
    blinks at 1 Hz and the RGB LED cycles red → green → blue, 1 s each, at 4 mA. Servo OE,
    buzzer and IRQ are low.
-3. Flash `build/icepilot.bin`. Read 4 bytes at register 0: `ICEP`. Read `VERSION` = `0x0200`.
+3. Flash `build/icepilot.bin`. Read 4 bytes at register 0: `ICEP`. Read `VERSION` = `0x0202`.
    Write and read `SCRATCH`. Check that the CAN chip on CE1 still answers.
 4. Write `CH1..16`, then `CONTROL = 1`: 50 Hz pulses on all 16 header pins (scope).
    Stop writing: the pulses stop after 100 ms.

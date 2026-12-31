@@ -148,7 +148,7 @@ read (an unconfigured FPGA leaves MISO floating high).
 
 ## 7. Driver checklist
 
-1. Boot step (hardware doc §5): CRESET pulse, wait for CDONE.
+1. Boot step (README.md, "Flashing"): CRESET pulse, wait for CDONE.
 2. Read 0x00 with 4 data bytes: expect `ICEP`. Read `VERSION` and `BUILD_ID` and compare
    them with the bitstream the firmware carries (§9); reflash only if they differ.
 3. Measure the core clock (§8) and scale every time value written or read.
@@ -191,7 +191,7 @@ embeds both files; at start-up it reads the FPGA's ID, `VERSION` and `BUILD_ID` 
 the configuration flash only if the FPGA does not answer `ICEP` or either value differs.
 After configuring, the iCE40 leaves the flash in deep power-down: send RES (`0xAB`) and wait
 ≥ 35 µs before any other flash command, or reads return `FF` and erases time out. The
-reflash sequence is in the hardware doc §5.
+reflash sequence is in README.md, "Flashing".
 
 ---
 
